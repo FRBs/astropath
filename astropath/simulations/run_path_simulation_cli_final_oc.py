@@ -150,6 +150,26 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SEED",
         help="Global random seed for reproducibility (default: None).",
     )
+    gen.add_argument(
+        "--zdm-nodes",
+        default=None,
+        metavar="NPZ",
+        help=(
+            "Path to a z-DM node grid (e.g. CHIME_hoffmann26_zdm_nodes.npz) to draw "
+            "z | DM from. Default: the built-in James+23 cell grid."
+        ),
+    )
+    gen.add_argument(
+        "--dm-jitter",
+        type=float,
+        default=0.0,
+        metavar="SIGMA",
+        help=(
+            "If > 0, draw z given DM_ex + N(0, SIGMA) pc/cm3 instead of DM_ex (tests "
+            "sensitivity to the DM_MW estimate). Localization pairing still uses the "
+            "unjittered DM_ex. Default: 0 (off)."
+        ),
+    )
 
     # ---- Host galaxy catalog (assign step) ----
     cat = p.add_argument_group("Host galaxy catalog (assign step)")
@@ -417,6 +437,11 @@ def _loc_tag(args: argparse.Namespace) -> str:
     return tag
 
 
+def _zdm_tag(zdm_nodes: str) -> str:
+    """'.../CHIME_hoffmann26_zdm_nodes.npz' -> 'hoffmann26'."""
+    return Path(zdm_nodes).stem.replace("CHIME_", "").replace("_zdm_nodes", "")
+
+
 def _make_output_names(args: argparse.Namespace) -> tuple[str, str]:
     """Return (full_output_path, digest_output_path) derived from CLI args."""
     out_dir = Path(args.output_dir)
@@ -429,6 +454,11 @@ def _make_output_names(args: argparse.Namespace) -> tuple[str, str]:
         f"{loc_tag}_{args.offset_dist}_{args.offset_prior}"
         f"_{args.mag_prior}_{path_cat_stem}_{args.n_frbs}"
     )
+    # Only non-default z-DM options change the name (default names unchanged)
+    if args.zdm_nodes:
+        stem += f"_zdm-{_zdm_tag(args.zdm_nodes)}"
+    if args.dm_jitter > 0:
+        stem += f"_dmjit{args.dm_jitter:g}"
 
     full_fn    = args.full_output   or str(out_dir / f"full_path_results_{args.tag}_{stem}_seed{args.seed}.parquet")
     digest_fn  = args.digest_output or str(out_dir / f"digest_{args.tag}_{stem}_seed{args.seed}.parquet")
@@ -569,12 +599,13 @@ def _load_locdm_table(filename: str) -> pd.DataFrame:
     return tab
 
 
-def _generate_frbs_exact_pairs(locdm: pd.DataFrame, n_frbs: int, survey: str, seed=None) -> pd.DataFrame:
+def _generate_frbs_exact_pairs(locdm: pd.DataFrame, n_frbs: int, survey: str, seed=None,
+                               zdm_nodes=None, dm_jitter=0.0) -> pd.DataFrame:
     """
     Same as generate_frbs(dm_catalog=...) except that DMs are NOT drawn from a
     KDE: whole rows of `locdm` are drawn with replacement and their DM_ex is
     used exactly. z | DM, M_r and m_r are drawn exactly as in generate_frbs
-    (same RNG stream layout).
+    (same RNG stream layout). zdm_nodes / dm_jitter: see generate_frbs.
     """
     import random
     from importlib.resources import files
@@ -603,12 +634,23 @@ def _generate_frbs_exact_pairs(locdm: pd.DataFrame, n_frbs: int, survey: str, se
     print(f"  {n_used}/{len(locdm)} real FRBs used; mean reuse {n_frbs / n_used:.0f}x per FRB")
 
     print("Sampling redshifts")
-    zs = gf.sample_redshifts_from_grid(dm_samples, pzdm, zvals, dmvals, rng=rng_z)
+    dm_for_z = dm_samples
+    if dm_jitter > 0:
+        dm_for_z = gf.jitter_dm_for_z(dm_samples, dm_jitter, seed_seq)
+        print(f"  z drawn given DM + N(0, {dm_jitter}) (clipped at 1 pc/cm3)")
+    if zdm_nodes is not None:
+        print(f"  z | DM from node grid {zdm_nodes}")
+        zs = gf.sample_redshifts_from_nodes(dm_for_z, zdm_nodes, rng=rng_z)
+    else:
+        zs = gf.sample_redshifts_from_grid(dm_for_z, pzdm, zvals, dmvals, rng=rng_z)
     print("Sampling host galaxy absolute magnitudes")
     Mr_samples = gf.sample_host_Mr(n_frbs, rng=rng_mr)
     mr_samples = gf.calculate_apparent_mag(Mr_samples, zs, cosmo=gf.DEFAULT_COSMO)
 
-    return pd.DataFrame({"DMeg": dm_samples, "z": zs, "M_r": Mr_samples, "m_r": mr_samples})
+    out = pd.DataFrame({"DMeg": dm_samples, "z": zs, "M_r": Mr_samples, "m_r": mr_samples})
+    if dm_jitter > 0:
+        out["DMeg_zsample"] = dm_for_z
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -641,6 +683,8 @@ def run_simulation(args: argparse.Namespace) -> None:
             n_frbs  = args.n_frbs,
             survey  = args.survey,
             seed    = args.seed,
+            zdm_nodes = args.zdm_nodes,
+            dm_jitter = args.dm_jitter,
         )
     else:
         frbs = generate_frbs(
@@ -648,6 +692,8 @@ def run_simulation(args: argparse.Namespace) -> None:
             survey     = args.survey,
             dm_catalog = locdm_catalog['DM_ex'].values,
             seed       = args.seed,
+            zdm_nodes  = args.zdm_nodes,
+            dm_jitter  = args.dm_jitter,
         )
     print(f"  Generated {len(frbs)} FRBs.")
 
@@ -783,6 +829,11 @@ def run_simulation(args: argparse.Namespace) -> None:
         hosts            = assignments,
         combined_catalog = host_catalog,
     )
+    # Record non-default z-DM options (default runs keep the usual columns)
+    if args.zdm_nodes:
+        digest["zdm_grid"] = _zdm_tag(args.zdm_nodes)
+    if args.dm_jitter > 0:
+        digest["dm_jitter"] = args.dm_jitter
 
     print(f"\n[step 5] Saving digest to:\n  {digest_fn}")
     Path(digest_fn).parent.mkdir(parents=True, exist_ok=True)
@@ -818,6 +869,9 @@ def _print_config(args: argparse.Namespace) -> None:
     print(f"  Survey           : {args.survey}")
     print(f"  N FRBs           : {args.n_frbs}")
     print(f"  Seed             : {args.seed}")
+    print(f"  z-DM grid        : {args.zdm_nodes or 'built-in James+23 cells'}")
+    if args.dm_jitter > 0:
+        print(f"  DM jitter for z  : {args.dm_jitter} pc/cm3")
     print(f"  Random?          : {args.random_locs}")
     print(f"  Host catalog     : {args.host_catalog}")
     print(f"  PATH catalog     : {args.path_catalog}")

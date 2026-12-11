@@ -249,6 +249,95 @@ def sample_redshifts_from_grid(dm_samples, pzdm, zvals, dmvals,
     return out
 
 
+# ---------------------------------------------------------------------------
+# z-DM node grids (density tabulated at zdm's evaluation points, z <= 3,
+# DM_EG <= 5000), built by zdm_node_grid.build_node_grid. Optional: used only
+# when a node-grid file is passed via `zdm_nodes`.
+# ---------------------------------------------------------------------------
+def load_node_grid(fn, which='progenitors'):
+    """Return (z_nodes, dm_nodes, density) with density shape (n_z, n_dm).
+
+    which: 'progenitors' (singles + reps), 'singles' or 'reps'.
+    """
+    d = np.load(fn)
+    if which == 'progenitors':
+        dens = d['singles'] + d['reps']
+    elif which in ('singles', 'reps'):
+        dens = d[which]
+    else:
+        raise ValueError(which)
+    return d['z_nodes'], d['dm_nodes'], dens
+
+
+def _node_column_cdfs(z, dens):
+    """Trapezoid CDF along z for every DM column: (n_z, n_dm), plus column totals."""
+    seg = 0.5 * (dens[1:] + dens[:-1]) * np.diff(z)[:, None]
+    cdf = np.vstack([np.zeros((1, dens.shape[1])), np.cumsum(seg, axis=0)])
+    return cdf, cdf[-1].copy()
+
+
+def sample_z_given_dm_nodes(dm_samples, z, dm_nodes, dens, rng=None, seed=None):
+    """Draw one redshift per DM from the bilinear node-grid density p(z | DM).
+
+    Linear in DM = mixture of the two neighbouring DM columns (weights
+    (1-t) N_k and t N_{k+1}); within a column z is drawn from the
+    piecewise-linear density by exact inversion. DMs outside the node range
+    are clamped to the end columns. Columns with no probability give NaN.
+    """
+    if rng is None:
+        rng = np.random.default_rng(seed)
+    dm = np.asarray(dm_samples, dtype=float)
+    cdf, tot = _node_column_cdfs(z, dens)
+
+    k = np.clip(np.searchsorted(dm_nodes, dm, side='right') - 1, 0, dm_nodes.size - 2)
+    t = np.clip((dm - dm_nodes[k]) / (dm_nodes[k + 1] - dm_nodes[k]), 0., 1.)
+    w_lo, w_hi = (1 - t) * tot[k], t * tot[k + 1]
+    pick_hi = rng.uniform(size=dm.size) * (w_lo + w_hi) < w_hi
+    col = np.where(pick_hi, k + 1, k)
+
+    u = rng.uniform(size=dm.size)
+    out = np.full(dm.size, np.nan)
+    dz = np.diff(z)
+    for j in np.unique(col):
+        if tot[j] <= 0:
+            continue
+        sel = np.flatnonzero(col == j)
+        c = cdf[:, j]
+        target = u[sel] * tot[j]
+        i = np.clip(np.searchsorted(c, target, side='right') - 1, 0, z.size - 2)
+        f0, f1 = dens[i, j], dens[i + 1, j]
+        slope = (f1 - f0) / dz[i]
+        rem = target - c[i]
+        # solve f0 x + slope x^2 / 2 = rem for x in [0, dz] (stable form)
+        disc = np.sqrt(np.maximum(f0 * f0 + 2 * slope * rem, 0.))
+        denom = f0 + disc
+        x = np.where(denom > 0, 2 * rem / np.where(denom > 0, denom, 1.), 0.)
+        out[sel] = z[i] + np.clip(x, 0., dz[i])
+    return out
+
+
+def sample_redshifts_from_nodes(dm_samples, zdm_nodes, rng=None):
+    """Load the node grid at path `zdm_nodes` and draw z | DM for each DM."""
+    zn, dmn, dens = load_node_grid(zdm_nodes)
+    zs = sample_z_given_dm_nodes(dm_samples, zn, dmn, dens, rng=rng)
+    if np.isnan(zs).any():
+        raise RuntimeError(f"node grid {zdm_nodes} returned NaN redshifts")
+    return zs
+
+
+def jitter_dm_for_z(dm_samples, dm_jitter, seed_seq, dm_floor=1.0):
+    """DMs used for z | DM when testing sensitivity to the DM_MW estimate.
+
+    Adds N(0, dm_jitter) to each DM (clipped at `dm_floor`), so z is drawn
+    from p(z | DM_true) with DM_true = DM_obs + noise. The noise comes from a
+    fresh child of `seed_seq`, so the DM, z and M_r streams are the same as
+    in an un-jittered run with the same seed.
+    """
+    rng_jit = np.random.default_rng(seed_seq.spawn(1)[0])
+    dm = np.asarray(dm_samples, dtype=float)
+    return np.clip(dm + rng_jit.normal(0., dm_jitter, size=dm.size), dm_floor, None)
+
+
 def sample_host_Mr(n_samples, Mr_pdf=None,
                    Mr_range=(-26., -13.), n_kde_points=1000, rng=None, seed=None):
     """
@@ -328,7 +417,7 @@ def calculate_apparent_mag(Mr, z, cosmo=None):
 
 
 def generate_frbs(n_frbs, survey, dm_catalog=None, 
-    cosmo=None, seed=None):
+    cosmo=None, seed=None, zdm_nodes=None, dm_jitter=0.0):
     """
     Generate a population of simulated FRBs with DM, z, Mr, and mr.
 
@@ -353,6 +442,14 @@ def generate_frbs(n_frbs, survey, dm_catalog=None,
         cosmo (astropy.cosmology, optional): Cosmology for the distance
             modulus. Defaults to Planck18.
         seed (int, optional): Random seed for reproducibility
+        zdm_nodes (str, optional): Path to a z-DM node grid npz (from
+            zdm_node_grid.build_node_grid). If given, z | DM is drawn from it
+            instead of the built-in grid. Requires dm_catalog.
+        dm_jitter (float, optional): If > 0, z is drawn given DM + N(0,
+            dm_jitter) (clipped at 1 pc/cm^3) instead of the sampled DM, to
+            test sensitivity to the DM_MW estimate. The returned 'DMeg' is the
+            unjittered DM; the jittered one is in 'DMeg_zsample'. Requires
+            dm_catalog. Default 0 (off).
 
     Returns:
         pandas.DataFrame: DataFrame with columns:
@@ -372,6 +469,10 @@ def generate_frbs(n_frbs, survey, dm_catalog=None,
     if survey not in SURVEY_GRIDS:
         raise ValueError(f"Unknown survey: {survey}. "
                         f"Available surveys: {list(SURVEY_GRIDS.keys())}")
+
+    if (zdm_nodes is not None or dm_jitter > 0) and dm_catalog is None:
+        raise ValueError("zdm_nodes and dm_jitter require dm_catalog (joint DM,z "
+                         "sampling from the grid is not supported with them)")
 
     if cosmo is None:
         cosmo = DEFAULT_COSMO
@@ -410,7 +511,13 @@ def generate_frbs(n_frbs, survey, dm_catalog=None,
     print("Sampling redshifts")
     if dm_catalog is not None:
         # Need to sample z from P(z|DM) for each DM
-        zs = sample_redshifts_from_grid(dm_samples, pzdm, zvals, dmvals, rng=rng_z)#, seed=seed)
+        dm_for_z = dm_samples
+        if dm_jitter > 0:
+            dm_for_z = jitter_dm_for_z(dm_samples, dm_jitter, seed_seq)
+        if zdm_nodes is not None:
+            zs = sample_redshifts_from_nodes(dm_for_z, zdm_nodes, rng=rng_z)
+        else:
+            zs = sample_redshifts_from_grid(dm_for_z, pzdm, zvals, dmvals, rng=rng_z)#, seed=seed)
     else:
         # Already sampled z along with DM
         zs = df_temp['z'].values
@@ -436,6 +543,8 @@ def generate_frbs(n_frbs, survey, dm_catalog=None,
         'M_r': Mr_samples,
         'm_r': mr_samples
     })
+    if dm_catalog is not None and dm_jitter > 0:
+        df_frbs['DMeg_zsample'] = dm_for_z
 
     return df_frbs
 
